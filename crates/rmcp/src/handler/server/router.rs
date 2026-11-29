@@ -3,7 +3,10 @@ use std::{borrow::Cow, sync::Arc};
 use prompt::{IntoPromptRoute, PromptRoute};
 use tool::{IntoToolRoute, ToolRoute};
 
-use super::{ServerHandler, shape_result_for_protocol_version};
+use super::{
+    ServerHandler, shape_result_for_protocol_version, validate_call_tool_response,
+    validate_request_metadata,
+};
 use crate::{
     RoleServer, Service,
     model::{
@@ -143,16 +146,22 @@ where
                     .contains_key(request.params.name.as_ref())
                     || !self.tool_router.transparent_when_not_found
                 {
+                    validate_request_metadata(self.service.as_ref(), true, false, &context)?;
+                    let client_declared_tasks = context
+                        .client_capabilities()
+                        .is_some_and(|caps| caps.supports_tasks());
                     let tool_call_context = crate::handler::server::tool::ToolCallContext::new(
                         self.service.as_ref(),
                         request.params,
                         context,
                     );
-                    let result = self
-                        .tool_router
-                        .call(tool_call_context)
-                        .await
-                        .map(ServerResult::from);
+                    let result =
+                        self.tool_router
+                            .call(tool_call_context)
+                            .await
+                            .and_then(|response| {
+                                validate_call_tool_response(response, client_declared_tasks)
+                            });
                     shape_result_for_protocol_version(result, protocol_version.as_ref())
                 } else {
                     self.service
@@ -161,6 +170,7 @@ where
                 }
             }
             ClientRequest::ListToolsRequest(_) => {
+                validate_request_metadata(self.service.as_ref(), true, false, &context)?;
                 let tools = self.tool_router.list_all();
                 shape_result_for_protocol_version(
                     Ok(ServerResult::ListToolsResult(ListToolsResult {
@@ -172,6 +182,7 @@ where
             }
             ClientRequest::GetPromptRequest(request) => {
                 if self.prompt_router.has_route(request.params.name.as_ref()) {
+                    validate_request_metadata(self.service.as_ref(), true, false, &context)?;
                     let prompt_context = crate::handler::server::prompt::PromptContext::new(
                         self.service.as_ref(),
                         request.params.name,
@@ -191,6 +202,7 @@ where
                 }
             }
             ClientRequest::ListPromptsRequest(_) => {
+                validate_request_metadata(self.service.as_ref(), true, false, &context)?;
                 let prompts = self.prompt_router.list_all();
                 shape_result_for_protocol_version(
                     Ok(ServerResult::ListPromptsResult(ListPromptsResult {

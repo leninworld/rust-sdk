@@ -1,13 +1,14 @@
 #![cfg(all(feature = "client", feature = "server", not(feature = "local")))]
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use rmcp::{
     ServerHandler, ServiceExt,
     handler::server::router::{Router, prompt::PromptRoute, tool::ToolRoute},
     model::{
-        CallToolResult, ClientJsonRpcMessage, GetPromptResult, Prompt, ServerCapabilities,
-        ServerConfig, ServerJsonRpcMessage, ServerResult, Tool,
+        CallToolResponse, CallToolResult, ClientJsonRpcMessage, CreateTaskResult, ErrorCode,
+        GetPromptResult, Prompt, ProtocolVersion, ServerCapabilities, ServerConfig,
+        ServerJsonRpcMessage, ServerResult, Task, TaskStatus, Tool,
     },
     transport::{IntoTransport, Transport},
 };
@@ -15,6 +16,25 @@ use rmcp::{
 struct DefaultHandler;
 
 impl ServerHandler for DefaultHandler {}
+
+const MODERN_ONLY_VERSIONS: &[ProtocolVersion] = &[ProtocolVersion::V_2026_07_28];
+
+struct ModernOnlyHandler;
+
+impl ServerHandler for ModernOnlyHandler {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_tasks()
+                .build(),
+        )
+    }
+
+    fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
+        Cow::Borrowed(MODERN_ONLY_VERSIONS)
+    }
+}
 
 struct ToolsOnlyHandler;
 
@@ -78,6 +98,56 @@ async fn result_value(client: &mut impl Transport<rmcp::RoleClient>) -> serde_js
         ServerJsonRpcMessage::Response(response) => serde_json::to_value(response.result).unwrap(),
         response => panic!("expected response, got {response:?}"),
     }
+}
+
+async fn error_value(client: &mut impl Transport<rmcp::RoleClient>) -> rmcp::ErrorData {
+    match client.receive().await.unwrap() {
+        ServerJsonRpcMessage::Error(error) => error.error,
+        response => panic!("expected error, got {response:?}"),
+    }
+}
+
+fn complete_meta(version: &str, tasks: bool) -> serde_json::Value {
+    let capabilities = if tasks {
+        serde_json::json!({"extensions": {"io.modelcontextprotocol/tasks": {}}})
+    } else {
+        serde_json::json!({})
+    };
+    serde_json::json!({
+        "io.modelcontextprotocol/protocolVersion": version,
+        "io.modelcontextprotocol/clientInfo": {
+            "name": "test-client",
+            "version": "0.0.1"
+        },
+        "io.modelcontextprotocol/clientCapabilities": capabilities
+    })
+}
+
+fn request(id: u64, method: &str, mut params: serde_json::Value) -> ClientJsonRpcMessage {
+    let object = params.as_object_mut().expect("params must be an object");
+    serde_json::from_value(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": object,
+    }))
+    .unwrap()
+}
+
+fn task_router() -> Router<ModernOnlyHandler> {
+    Router::new(ModernOnlyHandler).with_tool(ToolRoute::new_dyn(
+        Tool::new("task-tool", "test", Arc::new(Default::default())),
+        |_context| {
+            Box::pin(async {
+                Ok(CallToolResponse::Task(CreateTaskResult::new(Task::new(
+                    "task-1",
+                    TaskStatus::Working,
+                    "2026-11-29T00:00:00Z",
+                    "2026-11-29T00:00:00Z",
+                ))))
+            })
+        },
+    ))
 }
 
 async fn response_capabilities<S: ServerHandler>(
@@ -298,6 +368,166 @@ async fn router_calls_keep_legacy_wire_shape() {
         if method == "tools/call" {
             assert!(result.get("structuredContent").is_none(), "{result}");
             assert_eq!(result["content"][0]["text"], r#"["test"]"#);
+        }
+    }
+
+    server.await.unwrap().unwrap().cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn router_answered_requests_apply_metadata_and_version_checks() {
+    let (server_transport, client_transport) = tokio::io::duplex(16_384);
+    let server = tokio::spawn(async move {
+        let mut router = router(ModernOnlyHandler, true);
+        router.tool_router.disable_route("test-tool");
+        router.serve(server_transport).await
+    });
+    let mut client = IntoTransport::<rmcp::RoleClient, _, _>::into_transport(client_transport);
+
+    client
+        .send(request(
+            1,
+            "tools/list",
+            serde_json::json!({"_meta": complete_meta("2026-07-28", false)}),
+        ))
+        .await
+        .unwrap();
+    result_value(&mut client).await;
+
+    let routed_requests = [
+        ("tools/list", serde_json::json!({})),
+        ("prompts/list", serde_json::json!({})),
+        (
+            "tools/call",
+            serde_json::json!({"name": "test-tool", "arguments": {}}),
+        ),
+        (
+            "prompts/get",
+            serde_json::json!({"name": "test-prompt", "arguments": {}}),
+        ),
+        (
+            "tools/call",
+            serde_json::json!({"name": "missing-tool", "arguments": {}}),
+        ),
+    ];
+
+    let mut id = 2;
+    for (method, params) in routed_requests {
+        client
+            .send(request(id, method, params.clone()))
+            .await
+            .unwrap();
+        let error = error_value(&mut client).await;
+        assert_eq!(error.code, ErrorCode::INVALID_PARAMS, "{method}: {error:?}");
+        assert_eq!(
+            error.message,
+            "request _meta is missing or has malformed required fields: io.modelcontextprotocol/protocolVersion, io.modelcontextprotocol/clientCapabilities"
+        );
+        id += 1;
+
+        let mut params = params;
+        params
+            .as_object_mut()
+            .unwrap()
+            .insert("_meta".to_string(), complete_meta("2025-11-25", false));
+        client.send(request(id, method, params)).await.unwrap();
+        let error = error_value(&mut client).await;
+        assert_eq!(
+            error.code,
+            ErrorCode::UNSUPPORTED_PROTOCOL_VERSION,
+            "{method}: {error:?}"
+        );
+        assert_eq!(
+            error.data,
+            Some(serde_json::json!({
+                "requested": "2025-11-25",
+                "supported": ["2026-07-28"],
+            }))
+        );
+        id += 1;
+    }
+
+    server.await.unwrap().unwrap().cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn routed_task_result_requires_client_tasks_capability() {
+    for (tasks, expected_error) in [(false, true), (true, false)] {
+        let (server_transport, client_transport) = tokio::io::duplex(4096);
+        let server = tokio::spawn(async move { task_router().serve(server_transport).await });
+        let mut client = IntoTransport::<rmcp::RoleClient, _, _>::into_transport(client_transport);
+
+        client
+            .send(request(
+                1,
+                "tools/call",
+                serde_json::json!({
+                    "name": "task-tool",
+                    "arguments": {},
+                    "_meta": complete_meta("2026-07-28", tasks),
+                }),
+            ))
+            .await
+            .unwrap();
+
+        if expected_error {
+            let error = error_value(&mut client).await;
+            assert_eq!(error.code, ErrorCode::MISSING_REQUIRED_CLIENT_CAPABILITY);
+        } else {
+            match client.receive().await.unwrap() {
+                ServerJsonRpcMessage::Response(response) => {
+                    assert!(matches!(response.result, ServerResult::CreateTaskResult(_)));
+                }
+                response => panic!("expected task response, got {response:?}"),
+            }
+        }
+
+        server.await.unwrap().unwrap().cancel().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn router_answered_requests_allow_legacy_sessions_without_request_meta() {
+    let (server_transport, client_transport) = tokio::io::duplex(16_384);
+    let server =
+        tokio::spawn(async move { router(DefaultHandler, true).serve(server_transport).await });
+    let mut client = IntoTransport::<rmcp::RoleClient, _, _>::into_transport(client_transport);
+
+    client
+        .send(message(
+            r#"{
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "test-client", "version": "0.0.1"}
+                }
+            }"#,
+        ))
+        .await
+        .unwrap();
+    result_value(&mut client).await;
+
+    for (id, method, params) in [
+        (2, "tools/list", serde_json::json!({})),
+        (3, "prompts/list", serde_json::json!({})),
+        (
+            4,
+            "tools/call",
+            serde_json::json!({"name": "test-tool", "arguments": {}}),
+        ),
+        (
+            5,
+            "prompts/get",
+            serde_json::json!({"name": "test-prompt", "arguments": {}}),
+        ),
+    ] {
+        client.send(request(id, method, params)).await.unwrap();
+        match client.receive().await.unwrap() {
+            ServerJsonRpcMessage::Response(_) => {}
+            response => panic!("expected legacy response for {method}, got {response:?}"),
         }
     }
 
